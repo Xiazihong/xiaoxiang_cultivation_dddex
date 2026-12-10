@@ -1,0 +1,28 @@
+{
+  "required": true,
+  "minVersion": "0.8",
+  "package": "com.dddex.xiaoxiang.mixin",
+  "compatibilityLevel": "JAVA_17",
+  "refmap": "xiaoxiang_cultivation_dddex.refmap.json",
+  "mixins": [
+    "CorpseEntityMixin",
+    "DharmaBodyControlImmunityHandlerMixin",
+    "FormationCorePlateBlockEntityMixin",
+    "FormationPassageMixin",
+    "LevelPortalProtectionMixin",
+    "WanderingCultivatorEntityMixin"
+  ],
+  "client": [
+    "DharmaShellClientCollisionMixin",
+    "KeyboardHandlerMixin",
+    "SectCoreScreenMixin",
+    "SectJoinDialogueScreenMixin",
+    "SectScreenMixin"
+  ],
+  "server": [
+    "PersonalSpiritShieldHandlerMixin"
+  ],
+  "injectors": {
+    "defaultRequire": 1
+  }
+}
