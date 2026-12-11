@@ -4,24 +4,38 @@ import com.dddex.xiaoxiang.config.XddConfig;
 import com.dddex.xiaoxiang.config.XddFeature;
 import com.xiaoxiang.cultivation.cultivation.realm.Realm;
 import com.xiaoxiang.cultivation.cultivation.realm.SubStage;
+import com.xiaoxiang.cultivation.cultivation.companion.Mentorship;
 import com.xiaoxiang.cultivation.cultivation.sect.SectSavedData;
+import com.xiaoxiang.cultivation.entity.npc.NpcDeathReceiptSavedData;
 import com.xiaoxiang.cultivation.entity.npc.WanderingCultivatorEntity;
 import java.lang.reflect.Field;
+import java.lang.reflect.Method;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.UUID;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.nbt.CompoundTag;
+import net.minecraft.nbt.ListTag;
+import net.minecraft.nbt.NbtUtils;
+import net.minecraft.nbt.Tag;
+import net.minecraft.network.chat.Component;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.level.Level;
+import net.minecraft.world.phys.Vec3;
 import net.minecraftforge.event.TickEvent;
 import net.minecraftforge.event.entity.living.LivingDeathEvent;
 import net.minecraftforge.event.entity.EntityJoinLevelEvent;
+import net.minecraftforge.eventbus.api.EventPriority;
 import net.minecraftforge.eventbus.api.SubscribeEvent;
 import net.minecraftforge.fml.common.Mod;
 
@@ -43,11 +57,112 @@ public final class SectNpcRespawnHandler {
     private static Field obituariesField;
     private static boolean obituariesReflectionFailed;
 
+    /** 已在死亡前清空战利品的成员，用于死亡被其他机制阻止时回滚。 */
+    private static final Set<UUID> LOOT_CLEARED = new HashSet<>();
+
+    /** 死亡瞬间抓取的实体快照，重生时用于恢复装备、物品、功法与术法。 */
+    private static final Map<UUID, CompoundTag> DEATH_SNAPSHOTS = new HashMap<>();
+
+    /** 死亡瞬间抓取的师徒关系；原模组会在转亡魂后解除该 NPC 的徒弟关系。 */
+    private static final Map<UUID, CompoundTag> DEATH_RELATIONS = new HashMap<>();
+
+    /** 死亡前解析出的宗门 ID；NPC 转亡魂后实体上的宗门数据可能被清空。 */
+    private static final Map<UUID, String> DEATH_SECTS = new HashMap<>();
+
+    /** 原模组带快照的具现方法，优先使用以保证身份、性别、修为等状态一致。 */
+    private static Method materializeWithTag;
+    private static boolean materializeReflectionFailed;
+
+    private static Field mentorMastersField;
+    private static Field mentorPupilsField;
+    private static Field mentorNamesField;
+    private static Field mentorDeathNoticesField;
+    private static boolean mentorReflectionFailed;
+
+    /** 回填快照时剔除的运行时字段，避免新身体沿用死亡位置、亡魂状态与死亡回执。 */
+    private static final String[] RUNTIME_TAGS = {
+            "Pos", "Motion", "Rotation", "FallDistance", "Fire", "Air", "OnGround",
+            "Invulnerable", "PortalCooldown", "UUID", "Health", "HurtTime", "HurtByTimestamp",
+            "DeathTime", "AbsorptionAmount", "AttackTime", "Brain", "Passengers",
+            "Leash", "Leashed", "Vehicle", "RootVehicle", "HurtBy",
+            "LastHurtByMob", "LastHurtByMobTimestamp", "LastHurtMob", "LastHurtMobTimestamp",
+            "AngryAt", "AngryTime",
+            "NpcDeathReceiptId",
+            "NpcSoulState", "npcSoulState", "NpcSoulTicks", "npcSoulTicks",
+            "SoulDriftTicks", "soulDriftTicks", "wasSoul"
+    };
+
     private SectNpcRespawnHandler() {
     }
 
-    @SubscribeEvent
-    public static void onLivingDeath(LivingDeathEvent event) {
+    /**
+     * 在 {@code die()} 入口记录死亡前状态并清空战利品。
+     *
+     * <p>原模组在死亡事件的 HIGHEST 阶段就完成战利品结算和亡魂转换，
+     * 因此必须比事件更早执行；清空战利品后由重生快照回填，避免遗体/仓库复制装备。
+     */
+    public static void captureBeforeDeath(WanderingCultivatorEntity npc) {
+        if (!(npc.level() instanceof ServerLevel level) || !XddConfig.enabled(XddFeature.NPC_RESPAWN)) {
+            return;
+        }
+        // 亡魂消散阶段不再覆盖第一次死亡时的快照
+        if (npc.isNpcSoulState()) {
+            return;
+        }
+        CompoundTag snapshot = new CompoundTag();
+        npc.save(snapshot);
+        DEATH_SNAPSHOTS.put(npc.getUUID(), snapshot);
+        CompoundTag relations = captureMentorship(level.getServer(), npc.getUUID());
+        if (!relations.isEmpty()) {
+            DEATH_RELATIONS.put(npc.getUUID(), relations);
+        }
+        SectSavedData data = SectSavedData.get(level);
+        String sectId = resolveSectId(data, npc);
+        if (sectId != null) {
+            DEATH_SECTS.put(npc.getUUID(), sectId);
+            if (XddRespawnData.get(level.getServer()).entry(npc.getUUID()) == null) {
+                npc.clearDeathLootWithoutDrop();
+                LOOT_CLEARED.add(npc.getUUID());
+            }
+        }
+    }
+
+    @SubscribeEvent(priority = EventPriority.HIGHEST)
+    public static void captureDeathSnapshot(LivingDeathEvent event) {
+        if (!XddConfig.enabled(XddFeature.NPC_RESPAWN)) {
+            return;
+        }
+        if (event.getEntity() instanceof WanderingCultivatorEntity npc
+                && npc.level() instanceof ServerLevel level) {
+            // 正常情况下 die() 入口已完成抓取，这里仅作为异常情况下的兜底
+            if (!DEATH_SNAPSHOTS.containsKey(npc.getUUID())) {
+                CompoundTag snapshot = new CompoundTag();
+                npc.save(snapshot);
+                DEATH_SNAPSHOTS.put(npc.getUUID(), snapshot);
+            }
+            if (!DEATH_RELATIONS.containsKey(npc.getUUID())) {
+                CompoundTag relations = captureMentorship(level.getServer(), npc.getUUID());
+                if (!relations.isEmpty()) {
+                    DEATH_RELATIONS.put(npc.getUUID(), relations);
+                }
+            }
+            if (!DEATH_SECTS.containsKey(npc.getUUID())) {
+                String sectId = resolveSectId(SectSavedData.get(level), npc);
+                if (sectId != null) {
+                    DEATH_SECTS.put(npc.getUUID(), sectId);
+                }
+            }
+        }
+    }
+
+    /**
+     * 兜底清空死亡战利品。
+     *
+     * <p>正常情况下 {@link #captureBeforeDeath} 已在 {@code die()} 入口完成快照与清空；
+     * 这里仅处理混合注入未生效或事件被提前触发的异常情况。
+     */
+    @SubscribeEvent(priority = EventPriority.HIGH)
+    public static void clearDeathLootBeforeSoul(LivingDeathEvent event) {
         if (!XddConfig.enabled(XddFeature.NPC_RESPAWN)) {
             return;
         }
@@ -55,13 +170,44 @@ public final class SectNpcRespawnHandler {
                 || !(npc.level() instanceof ServerLevel level)) {
             return;
         }
+        if (!DEATH_SNAPSHOTS.containsKey(npc.getUUID())
+                || !isRespawnCandidate(level, npc)
+                || XddRespawnData.get(level.getServer()).entry(npc.getUUID()) != null) {
+            return;
+        }
+        npc.clearDeathLootWithoutDrop();
+        LOOT_CLEARED.add(npc.getUUID());
+    }
+
+    @SubscribeEvent(priority = EventPriority.LOWEST, receiveCanceled = true)
+    public static void onLivingDeath(LivingDeathEvent event) {
+        if (!(event.getEntity() instanceof WanderingCultivatorEntity npc)
+                || !(npc.level() instanceof ServerLevel level)) {
+            return;
+        }
+        CompoundTag snapshot = DEATH_SNAPSHOTS.remove(npc.getUUID());
+        CompoundTag relations = DEATH_RELATIONS.remove(npc.getUUID());
+        String resolvedSectId = DEATH_SECTS.remove(npc.getUUID());
+        boolean lootCleared = LOOT_CLEARED.remove(npc.getUUID());
+        if (!XddConfig.enabled(XddFeature.NPC_RESPAWN)) {
+            rollbackLoot(npc, snapshot, lootCleared);
+            return;
+        }
+        // 原模组会取消 NPC 的死亡事件并转为亡魂，因此不能用 isCanceled 判断；
+        // 只有真正进入亡魂状态才登记重生，被其他机制救回时回滚战利品
+        if (!npc.isNpcSoulState()) {
+            rollbackLoot(npc, snapshot, lootCleared);
+            return;
+        }
         SectSavedData data = SectSavedData.get(level);
-        String sectId = data.sectIdOf(npc);
-        if (sectId == null || !sectId.startsWith("player:")) {
+        String sectId = resolvedSectId != null ? resolvedSectId : resolveSectId(data, npc);
+        if (sectId == null) {
+            rollbackLoot(npc, snapshot, lootCleared);
             return;
         }
         Optional<SectSavedData.SectRecord> record = data.byId(sectId);
         if (record.isEmpty()) {
+            rollbackLoot(npc, snapshot, lootCleared);
             return;
         }
         UUID memberId = npc.getUUID();
@@ -69,11 +215,14 @@ public final class SectNpcRespawnHandler {
         if (respawns.entry(memberId) != null) {
             return;
         }
-        // 只处理名册中真实存在的 NPC 成员
-        boolean listed = data.diplomaticRoster(sectId).stream()
-                .anyMatch(row -> memberId.equals(row.getUUID("Uuid")) && !row.getBoolean("Player"));
-        if (!listed) {
+        // 死亡后原模组会写讣告并把成员排除出名册接口，这里直接查成员表
+        if (!XddSectMemberState.hasMember(record.get(), memberId)) {
+            rollbackLoot(npc, snapshot, lootCleared);
             return;
+        }
+        if (snapshot == null) {
+            snapshot = new CompoundTag();
+            npc.save(snapshot);
         }
 
         String realmId = data.memberRealmIdForGameTest(sectId, memberId);
@@ -93,7 +242,9 @@ public final class SectNpcRespawnHandler {
                 record.get().dimension,
                 spawnPos,
                 level.getGameTime() + duration,
-                0));
+                0,
+                snapshot,
+                relations));
     }
 
     /**
@@ -142,7 +293,8 @@ public final class SectNpcRespawnHandler {
     }
 
     @SubscribeEvent
-    public static void onServerTick(TickEvent.ServerTickEvent event) {        if (!XddConfig.enabled(XddFeature.NPC_RESPAWN)) {
+    public static void onServerTick(TickEvent.ServerTickEvent event) {
+        if (!XddConfig.enabled(XddFeature.NPC_RESPAWN)) {
             return;
         }
         if (event.phase != TickEvent.Phase.END) {
@@ -183,9 +335,17 @@ public final class SectNpcRespawnHandler {
             respawns.reschedule(entry, server.overworld().getGameTime() + RETRY_TICKS, entry.attempts());
             return;
         }
-        WanderingCultivatorEntity npc = sectData.materializeMemberBodyForGameTest(
-                level, entry.sectId(), entry.id(), entry.spawnPos());
+        WanderingCultivatorEntity npc = materializeWithSnapshot(sectData, level, record, entry);
+        if (npc == null) {
+            // 回退：原模组随机身体
+            npc = sectData.materializeMemberBodyForGameTest(
+                    level, entry.sectId(), entry.id(), entry.spawnPos());
+        }
         if (npc != null) {
+            // 原模组具现后还会用成员记录覆盖装备、修为与交易点等（死亡结算数据），
+            // 这里最后再用死亡快照覆盖一次，确保重生前后状态一致
+            restoreSnapshot(npc, entry);
+            restoreMentorship(level.getServer(), npc, entry);
             removeObituary(sectData, record, entry.id());
             respawns.remove(entry.id());
             return;
@@ -217,9 +377,249 @@ public final class SectNpcRespawnHandler {
             data.setDirty();
         }
         if (soul != null) {
+            markDeathReceiptReanimated(level.getServer(), soul);
             soul.discard();
         }
         return flagCleared || soul != null;
+    }
+
+    /**
+     * 优先调用原模组“带 NBT 快照”的具现流程。
+     *
+     * <p>该流程会在 finalizeSpawn 之前恢复完整身体数据，随后再写入成员当前的姓名、职位与住所，
+     * 因此性别、灵根、体质、修为、真元、正邪值、交易点与简介等都会保持死亡前状态。
+     */
+    private static WanderingCultivatorEntity materializeWithSnapshot(
+            SectSavedData sectData, ServerLevel level, SectSavedData.SectRecord record, XddRespawnData.Entry entry) {
+        CompoundTag snapshot = entry.snapshot();
+        if (snapshot == null || snapshot.isEmpty()) {
+            return null;
+        }
+        Object member = XddSectMemberState.memberRecord(record, entry.id());
+        if (member == null) {
+            return null;
+        }
+        try {
+            if (materializeWithTag == null && !materializeReflectionFailed) {
+                materializeWithTag = SectSavedData.class.getDeclaredMethod("materializeMemberBody",
+                        ServerLevel.class,
+                        SectSavedData.SectRecord.class,
+                        Class.forName("com.xiaoxiang.cultivation.cultivation.sect.SectSavedData$MemberRecord"),
+                        BlockPos.class,
+                        CompoundTag.class);
+                materializeWithTag.setAccessible(true);
+            }
+            if (materializeWithTag == null) {
+                return null;
+            }
+            return (WanderingCultivatorEntity) materializeWithTag.invoke(
+                    sectData, level, record, member, entry.spawnPos(), sanitizeSnapshot(snapshot));
+        } catch (Throwable ignored) {
+            materializeReflectionFailed = true;
+            materializeWithTag = null;
+            return null;
+        }
+    }
+
+    /** 复制快照并剔除死亡位置、濒死状态、亡魂标记等运行时字段。 */
+    private static CompoundTag sanitizeSnapshot(CompoundTag snapshot) {
+        CompoundTag tag = snapshot.copy();
+        for (String key : RUNTIME_TAGS) {
+            tag.remove(key);
+        }
+        return tag;
+    }
+
+    /**
+     * 回退路径：把死亡快照回填到随机生成的新身体。
+     *
+     * <p>包含 ForgeCaps，用于恢复能力数据中的修为、正邪值、交易点等信息；
+     * 因为重生的是同一成员，覆盖后的宗门身份与具现流程写入的值一致。
+     */
+    private static void restoreSnapshot(WanderingCultivatorEntity npc, XddRespawnData.Entry entry) {
+        CompoundTag snapshot = entry.snapshot();
+        if (snapshot == null || snapshot.isEmpty()) {
+            return;
+        }
+        try {
+            npc.load(sanitizeSnapshot(snapshot));
+        } catch (RuntimeException ignored) {
+            // 快照损坏时保留原模组生成的身体，不影响重生流程
+            return;
+        }
+        npc.setUUID(entry.id());
+        npc.moveTo(entry.spawnPos().getX() + 0.5D, entry.spawnPos().getY(), entry.spawnPos().getZ() + 0.5D,
+                npc.getYRot(), npc.getXRot());
+        npc.setDeltaMovement(Vec3.ZERO);
+        npc.setHealth(npc.getMaxHealth());
+        npc.setPersistenceRequired();
+    }
+
+    /** 解析 NPC 所属玩家宗门；实体宗门数据丢失时按成员 UUID 反查存档。 */
+    private static String resolveSectId(SectSavedData data, WanderingCultivatorEntity npc) {
+        String sectId = data.sectIdOf(npc);
+        if (sectId == null || !sectId.startsWith("player:")) {
+            sectId = XddSectMemberState.findSectId(data, npc.getUUID());
+        }
+        return sectId != null && sectId.startsWith("player:") ? sectId : null;
+    }
+
+    /** 判断该 NPC 是否为玩家宗门成员（死亡处理前调用，此时成员记录仍完整）。 */
+    private static boolean isRespawnCandidate(ServerLevel level, WanderingCultivatorEntity npc) {
+        try {
+            SectSavedData data = SectSavedData.get(level);
+            String sectId = resolveSectId(data, npc);
+            if (sectId == null) {
+                return false;
+            }
+            Optional<SectSavedData.SectRecord> record = data.byId(sectId);
+            return record.isPresent() && XddSectMemberState.hasMember(record.get(), npc.getUUID());
+        } catch (RuntimeException e) {
+            return false;
+        }
+    }
+
+    /** 死亡未真正发生或无法登记重生时，把已清空的战利品从快照回滚。 */
+    private static void rollbackLoot(WanderingCultivatorEntity npc, CompoundTag snapshot, boolean lootCleared) {
+        if (!lootCleared || snapshot == null || snapshot.isEmpty()) {
+            return;
+        }
+        Vec3 pos = npc.position();
+        float yaw = npc.getYRot();
+        float pitch = npc.getXRot();
+        try {
+            npc.load(sanitizeSnapshot(snapshot));
+        } catch (RuntimeException e) {
+            return;
+        }
+        npc.moveTo(pos.x, pos.y, pos.z, yaw, pitch);
+        npc.setDeltaMovement(Vec3.ZERO);
+    }
+
+    /** 抓取死亡前的师徒关系；原模组会在 NPC 转亡魂后自动解除其徒弟关系。 */
+    private static CompoundTag captureMentorship(MinecraftServer server, UUID memberId) {
+        CompoundTag tag = new CompoundTag();
+        try {
+            Mentorship mentorship = Mentorship.get(server);
+            CompoundTag names = new CompoundTag();
+            Component selfName = mentorship.name(memberId);
+            if (selfName != null) {
+                names.putString(memberId.toString(), Component.Serializer.toJson(selfName));
+            }
+            UUID masterId = mentorship.master(memberId);
+            if (masterId != null) {
+                tag.put("Master", NbtUtils.createUUID(masterId));
+                Component masterName = mentorship.name(masterId);
+                if (masterName != null) {
+                    names.putString(masterId.toString(), Component.Serializer.toJson(masterName));
+                }
+            }
+            ListTag pupils = new ListTag();
+            for (UUID pupilId : mentorship.pupils(memberId)) {
+                pupils.add(NbtUtils.createUUID(pupilId));
+                Component pupilName = mentorship.name(pupilId);
+                if (pupilName != null) {
+                    names.putString(pupilId.toString(), Component.Serializer.toJson(pupilName));
+                }
+            }
+            if (!pupils.isEmpty()) {
+                tag.put("Pupils", pupils);
+            }
+            if (!names.isEmpty()) {
+                tag.put("Names", names);
+            }
+        } catch (RuntimeException ignored) {
+            // 关系读取失败时不影响重生与装备恢复
+        }
+        return tag;
+    }
+
+    /** 重生后恢复师徒关系，并清掉原模组待投递的“师父陨落”通知。 */
+    @SuppressWarnings("unchecked")
+    private static void restoreMentorship(MinecraftServer server, WanderingCultivatorEntity npc,
+                                          XddRespawnData.Entry entry) {
+        CompoundTag relations = entry.relations();
+        if (relations == null || relations.isEmpty() || !initMentorshipReflection()) {
+            return;
+        }
+        try {
+            Mentorship mentorship = Mentorship.get(server);
+            Map<UUID, UUID> masters = (Map<UUID, UUID>) mentorMastersField.get(mentorship);
+            Map<UUID, Set<UUID>> pupils = (Map<UUID, Set<UUID>>) mentorPupilsField.get(mentorship);
+            Map<UUID, Component> names = (Map<UUID, Component>) mentorNamesField.get(mentorship);
+            Map<UUID, UUID> notices = (Map<UUID, UUID>) mentorDeathNoticesField.get(mentorship);
+            UUID memberId = entry.id();
+
+            if (relations.contains("Master")) {
+                UUID masterId = NbtUtils.loadUUID(relations.get("Master"));
+                masters.put(memberId, masterId);
+                pupils.computeIfAbsent(masterId, key -> new LinkedHashSet<>()).add(memberId);
+                notices.remove(memberId);
+            }
+            ListTag pupilTags = relations.getList("Pupils", Tag.TAG_INT_ARRAY);
+            for (Tag pupilTag : pupilTags) {
+                UUID pupilId = NbtUtils.loadUUID(pupilTag);
+                masters.put(pupilId, memberId);
+                pupils.computeIfAbsent(memberId, key -> new LinkedHashSet<>()).add(pupilId);
+                notices.remove(pupilId);
+            }
+            CompoundTag nameTags = relations.getCompound("Names");
+            for (String key : nameTags.getAllKeys()) {
+                try {
+                    Component name = Component.Serializer.fromJson(nameTags.getString(key));
+                    if (name != null) {
+                        names.put(UUID.fromString(key), name);
+                    }
+                } catch (RuntimeException ignored) {
+                    // 单条名称损坏时跳过
+                }
+            }
+            mentorship.remember(npc);
+        } catch (Throwable throwable) {
+            mentorReflectionFailed = true;
+        }
+    }
+
+    private static boolean initMentorshipReflection() {
+        if (mentorReflectionFailed) {
+            return false;
+        }
+        if (mentorMastersField != null) {
+            return true;
+        }
+        try {
+            mentorMastersField = Mentorship.class.getDeclaredField("masters");
+            mentorPupilsField = Mentorship.class.getDeclaredField("pupils");
+            mentorNamesField = Mentorship.class.getDeclaredField("names");
+            mentorDeathNoticesField = Mentorship.class.getDeclaredField("masterDeathNotices");
+            mentorMastersField.setAccessible(true);
+            mentorPupilsField.setAccessible(true);
+            mentorNamesField.setAccessible(true);
+            mentorDeathNoticesField.setAccessible(true);
+            return true;
+        } catch (Throwable throwable) {
+            mentorReflectionFailed = true;
+            return false;
+        }
+    }
+
+    /** 抓取 NPC 当前 NBT，供手动卡魂处理时保存装备与功法。 */
+    public static CompoundTag captureSnapshot(WanderingCultivatorEntity npc) {
+        CompoundTag snapshot = new CompoundTag();
+        npc.save(snapshot);
+        return snapshot;
+    }
+
+    /** 终止亡魂对应的原模组死亡回执，避免重生后与仓库/遗体重复发放装备。 */
+    public static void markDeathReceiptReanimated(MinecraftServer server, WanderingCultivatorEntity soul) {
+        try {
+            UUID receiptId = soul.getPendingNpcDeathReceiptId();
+            if (receiptId != null) {
+                NpcDeathReceiptSavedData.get(server).markReanimated(server, receiptId);
+            }
+        } catch (RuntimeException ignored) {
+            // 原模组接口变化时不影响重生本体
+        }
     }
 
     private static ServerLevel levelOf(MinecraftServer server, String dimensionId) {

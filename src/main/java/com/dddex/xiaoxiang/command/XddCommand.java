@@ -426,11 +426,15 @@ public final class XddCommand {
         long now = level.getGameTime();
         int fixed = 0;
         for (UUID memberId : souls) {
-            // 丢弃残留的亡魂实体
+            // 丢弃残留的亡魂实体，并保留其装备、物品与功法快照
+            CompoundTag snapshot = null;
             for (ServerLevel candidate : player.server.getAllLevels()) {
                 if (candidate.getEntity(memberId) instanceof WanderingCultivatorEntity npc
                         && npc.isNpcSoulState()) {
+                    snapshot = SectNpcRespawnHandler.captureSnapshot(npc);
+                    SectNpcRespawnHandler.markDeathReceiptReanimated(player.server, npc);
                     npc.discard();
+                    break;
                 }
             }
             if (!XddSectMemberState.clearSoulState(record, memberId)) {
@@ -451,7 +455,9 @@ public final class XddCommand {
                         record.dimension,
                         spawn,
                         now + SectNpcRespawnHandler.respawnTicks(realmId, subStageId),
-                        0));
+                        0,
+                        snapshot,
+                        null));
             }
         }
         data.setDirty();

@@ -18,9 +18,10 @@ import net.minecraft.world.level.saveddata.SavedData;
 public final class XddRespawnData extends SavedData {
     private static final String FILE_ID = "xiaoxiang_cultivation_dddex_respawns";
 
-    /** 单个待重生成员。 */
+    /** 单个待重生成员；snapshot 为死亡瞬间的实体 NBT，relations 为死亡前师徒关系快照。 */
     public record Entry(UUID id, String sectId, String name, String realmId, String subStageId, String hallId,
-                       String dimension, BlockPos spawnPos, long dueGameTime, int attempts) {
+                       String dimension, BlockPos spawnPos, long dueGameTime, int attempts,
+                       CompoundTag snapshot, CompoundTag relations) {
     }
 
     private final Map<UUID, Entry> entries = new HashMap<>();
@@ -74,7 +75,8 @@ public final class XddRespawnData extends SavedData {
     /** 重生失败后延迟重试。 */
     public void reschedule(Entry entry, long dueGameTime, int attempts) {
         this.entries.put(entry.id(), new Entry(entry.id(), entry.sectId(), entry.name(), entry.realmId(),
-                entry.subStageId(), entry.hallId(), entry.dimension(), entry.spawnPos(), dueGameTime, attempts));
+                entry.subStageId(), entry.hallId(), entry.dimension(), entry.spawnPos(), dueGameTime, attempts,
+                entry.snapshot(), entry.relations()));
         this.setDirty();
     }
 
@@ -93,6 +95,12 @@ public final class XddRespawnData extends SavedData {
             row.putLong("Pos", entry.spawnPos().asLong());
             row.putLong("Due", entry.dueGameTime());
             row.putInt("Attempts", entry.attempts());
+            if (entry.snapshot() != null) {
+                row.put("Snapshot", entry.snapshot().copy());
+            }
+            if (entry.relations() != null) {
+                row.put("Relations", entry.relations().copy());
+            }
             list.add(row);
         }
         tag.put("Entries", list);
@@ -107,6 +115,12 @@ public final class XddRespawnData extends SavedData {
                 continue;
             }
             UUID id = row.getUUID("Uuid");
+            CompoundTag snapshot = row.contains("Snapshot", Tag.TAG_COMPOUND)
+                    ? row.getCompound("Snapshot")
+                    : null;
+            CompoundTag relations = row.contains("Relations", Tag.TAG_COMPOUND)
+                    ? row.getCompound("Relations")
+                    : null;
             data.entries.put(id, new Entry(
                     id,
                     row.getString("SectId"),
@@ -117,7 +131,9 @@ public final class XddRespawnData extends SavedData {
                     row.getString("Dimension"),
                     BlockPos.of(row.getLong("Pos")),
                     row.getLong("Due"),
-                    row.getInt("Attempts")));
+                    row.getInt("Attempts"),
+                    snapshot == null || snapshot.isEmpty() ? null : snapshot,
+                    relations == null || relations.isEmpty() ? null : relations));
         }
         return data;
     }
