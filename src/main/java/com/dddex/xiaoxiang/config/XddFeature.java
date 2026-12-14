@@ -37,10 +37,6 @@ public enum XddFeature {
             "清除魔道仇恨开关。开启时 /xdd demonGrudge clear 清除妖族个人记仇、移除相关攻城记录，",
             "并让参战记录退出对应战役。关闭后该命令隐藏且无法执行。"
     }),
-    KILL_BEAST("commands", "killBeast", new String[]{
-            "击杀契约兽开关。开启时 /xdd killBeast 击杀光标所指、主人已死亡且处于休眠状态的契约兽。",
-            "关闭后该命令隐藏且无法执行，不会误伤普通生物或玩家宠物。"
-    }),
     SPAWN_GUARD("commands", "spawnGuard", new String[]{
             "生成城卫开关。开启时 /xdd spawnGuard 在光标所在城市内生成一名绑定真实城防岗位的守卫。",
             "关闭后该命令隐藏且无法执行。"
@@ -93,9 +89,9 @@ public enum XddFeature {
             "化骨加速开关。开启时玩家手动化骨每次推进 7200 tick（约 30%）；",
             "关闭后恢复原版 800 tick（约 3.33%）。"
     }),
-    SHIELD_PASSAGE("features", "shieldPassage", new String[]{
-            "灵盾同宗/同队放行开关。开启时同宗或同队成员可以穿过友方灵盾罩，敌对单位仍被阻挡；",
-            "创造模式玩家依旧无视所有灵盾。关闭后恢复原模组碰撞判定。"
+    SHIELD_PASSABLE("features", "shieldPassable", new String[]{
+            "灵盾方块放行开关。开启时玩家、NPC 与生物可自由穿过灵盾/法身显化的隐藏方块，",
+            "投掷物仍会被格挡并正常吸收伤害；关闭后恢复原模组碰撞，实体无法穿过灵盾。"
     }),
     CREATIVE_IMMUNITY("features", "creativeImmunity", new String[]{
             "创造模式免疫开关。开启时创造模式玩家免疫有害状态效果与模组控制类法术（水牢、冰封、定身等），",

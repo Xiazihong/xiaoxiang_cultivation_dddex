@@ -6,6 +6,7 @@ import com.xiaoxiang.cultivation.cultivation.realm.Realm;
 import com.xiaoxiang.cultivation.cultivation.realm.SubStage;
 import com.xiaoxiang.cultivation.cultivation.companion.Mentorship;
 import com.xiaoxiang.cultivation.cultivation.sect.SectSavedData;
+import com.xiaoxiang.cultivation.entity.npc.CorpseEntity;
 import com.xiaoxiang.cultivation.entity.npc.NpcDeathReceiptSavedData;
 import com.xiaoxiang.cultivation.entity.npc.WanderingCultivatorEntity;
 import java.lang.reflect.Field;
@@ -28,6 +29,7 @@ import net.minecraft.network.chat.Component;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.server.MinecraftServer;
+import net.minecraft.server.TickTask;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.level.Level;
@@ -256,8 +258,24 @@ public final class SectNpcRespawnHandler {
         if (!XddConfig.enabled(XddFeature.NPC_RESPAWN)) {
             return;
         }
-        if (!(event.getLevel() instanceof ServerLevel level)
-                || !(event.getEntity() instanceof WanderingCultivatorEntity soul)
+        if (!(event.getLevel() instanceof ServerLevel level)) {
+            return;
+        }
+        // 宗门弟子死亡后不保留空尸体：延迟 1 tick 再移除，
+        // 让原模组先完成亡魂登记与死亡回执，避免打断重生流程
+        if (event.getEntity() instanceof CorpseEntity corpse && corpse.isNpcCorpse()) {
+            UUID owner = corpse.getOwnerUuid();
+            if (owner != null && XddSectMemberState.findSectId(SectSavedData.get(level), owner) != null) {
+                MinecraftServer server = level.getServer();
+                server.tell(new TickTask(server.getTickCount() + 1, () -> {
+                    if (!corpse.isRemoved()) {
+                        corpse.discard();
+                    }
+                }));
+            }
+            return;
+        }
+        if (!(event.getEntity() instanceof WanderingCultivatorEntity soul)
                 || !soul.isNpcSoulState()) {
             return;
         }

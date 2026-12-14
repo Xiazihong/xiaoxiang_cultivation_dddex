@@ -36,8 +36,6 @@ import com.xiaoxiang.cultivation.cultivation.siege.DemonSiegeCensus;
 import com.xiaoxiang.cultivation.cultivation.siege.DemonSiegeData;
 import com.xiaoxiang.cultivation.cultivation.siege.DemonSiegeTickets;
 import com.xiaoxiang.cultivation.cultivation.sect.SectSavedData;
-import com.xiaoxiang.cultivation.cultivation.yuling.BeastCare;
-import com.xiaoxiang.cultivation.cultivation.yuling.BeastPacts;
 import com.xiaoxiang.cultivation.entity.npc.WanderingCultivatorEntity;
 import com.xiaoxiang.cultivation.event.CapabilityEvents;
 import com.xiaoxiang.cultivation.event.DemonHatredHandler;
@@ -65,7 +63,6 @@ import net.minecraft.world.entity.EquipmentSlot;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.Mob;
 import net.minecraft.world.entity.MobSpawnType;
-import net.minecraft.world.entity.projectile.ProjectileUtil;
 import net.minecraft.world.item.ItemStack;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.block.Block;
@@ -73,11 +70,9 @@ import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.HorizontalDirectionalBlock;
 import net.minecraft.world.level.block.entity.BlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
-import net.minecraft.world.level.storage.LevelResource;
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.chunk.LevelChunkSection;
 import net.minecraft.world.phys.BlockHitResult;
-import net.minecraft.world.phys.EntityHitResult;
 import net.minecraft.world.phys.HitResult;
 import net.minecraft.world.phys.Vec3;
 import net.minecraftforge.event.RegisterCommandsEvent;
@@ -146,8 +141,6 @@ public final class XddCommand {
                                         .then(Commands.argument("targets", EntityArgument.players())
                                                 .executes(context -> clearDemonGrudgeTargets(
                                                         context, EntityArgument.getPlayers(context, "targets"))))))
-                        .then(Commands.literal("killBeast")
-                                .executes(context -> killBeast(context, context.getSource().getPlayerOrException())))
                         .then(Commands.literal("spawnGuard")
                                 .executes(XddCommand::spawnGuard))
                         .then(Commands.literal("spawnResident")
@@ -219,9 +212,6 @@ public final class XddCommand {
         addHelpLine(lines, XddFeature.DEMON_GRUDGE_CLEAR,
                 "/xdd demonGrudge clear [targets]",
                 "command.xiaoxiang_cultivation_dddex.help.demon");
-        addHelpLine(lines, XddFeature.KILL_BEAST,
-                "/xdd killBeast",
-                "command.xiaoxiang_cultivation_dddex.help.kill_beast");
         addHelpLine(lines, XddFeature.SPAWN_GUARD,
                 "/xdd spawnGuard",
                 "command.xiaoxiang_cultivation_dddex.help.spawn_guard");
@@ -567,67 +557,6 @@ public final class XddCommand {
             cleared += clearDemonGrudge(context, target);
         }
         return cleared;
-    }
-
-    private static int killBeast(CommandContext<CommandSourceStack> context, ServerPlayer player) {
-        if (!FeatureGuard.allow(context.getSource(), XddFeature.KILL_BEAST)) {
-            return 0;
-        }
-        MinecraftServer server = player.server;
-        ServerLevel level = player.serverLevel();
-        // 沿视线 8 格寻找第一个实体（被方块遮挡则截断）
-        Vec3 eye = player.getEyePosition();
-        Vec3 end = eye.add(player.getLookAngle().scale(8.0D));
-        HitResult blockHit = player.pick(8.0D, 1.0F, false);
-        Vec3 limit = blockHit.getType() != HitResult.Type.MISS ? blockHit.getLocation() : end;
-        EntityHitResult hit = ProjectileUtil.getEntityHitResult(
-                player.level(), player, eye, limit, player.getBoundingBox().inflate(8.0D), e -> e != player);
-        if (hit == null) {
-            context.getSource().sendFailure(Component.translatable(
-                    "command.xiaoxiang_cultivation_dddex.kill_beast.no_target"));
-            return 0;
-        }
-        Entity target = hit.getEntity();
-        if (!(target instanceof Mob mob)) {
-            context.getSource().sendFailure(Component.translatable(
-                    "command.xiaoxiang_cultivation_dddex.kill_beast.not_beast", target.getDisplayName()));
-            return 0;
-        }
-        // 条件 1：必须是契约兽（有主人）
-        UUID owner = BeastPacts.owner(mob);
-        if (owner == null) {
-            context.getSource().sendFailure(Component.translatable(
-                    "command.xiaoxiang_cultivation_dddex.kill_beast.not_beast", target.getDisplayName()));
-            return 0;
-        }
-        // 条件 2：主人是真实玩家（含离线）——playerdata 存档存在即玩家，NPC 不会写 playerdata
-        java.nio.file.Path ownerData = server.getWorldPath(LevelResource.ROOT)
-                .resolve("playerdata").resolve(owner + ".dat");
-        if (java.nio.file.Files.exists(ownerData)) {
-            context.getSource().sendFailure(Component.translatable(
-                    "command.xiaoxiang_cultivation_dddex.kill_beast.owner_alive_player", target.getDisplayName()));
-            return 0;
-        }
-        // 条件 3：主人已死亡（主人实体不存在或处于死亡状态）
-        Entity ownerEntity = level.getEntity(owner);
-        boolean ownerDead = ownerEntity == null
-                || ownerEntity instanceof LivingEntity living && living.isDeadOrDying();
-        if (!ownerDead) {
-            context.getSource().sendFailure(Component.translatable(
-                    "command.xiaoxiang_cultivation_dddex.kill_beast.owner_alive", target.getDisplayName()));
-            return 0;
-        }
-        // 条件 4：契约兽处于休眠状态
-        if (!BeastCare.sleeping(mob)) {
-            context.getSource().sendFailure(Component.translatable(
-                    "command.xiaoxiang_cultivation_dddex.kill_beast.not_sleeping", target.getDisplayName()));
-            return 0;
-        }
-        // genericKill 属于 BYPASSES_INVULNERABILITY，可绕过休眠保护真正击杀
-        mob.kill();
-        context.getSource().sendSuccess(() -> Component.translatable(
-                "command.xiaoxiang_cultivation_dddex.kill_beast.done", target.getDisplayName()), true);
-        return 1;
     }
 
     private static int spawnGuard(CommandContext<CommandSourceStack> context) throws CommandSyntaxException {

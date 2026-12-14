@@ -2,6 +2,7 @@ package com.dddex.xiaoxiang.network;
 
 import com.dddex.xiaoxiang.config.FeatureGuard;
 import com.dddex.xiaoxiang.config.XddFeature;
+import com.dddex.xiaoxiang.sect.CrossDimensionInvite;
 import com.dddex.xiaoxiang.sect.NpcRecruitRules;
 import com.xiaoxiang.cultivation.cultivation.sect.SectRole;
 import com.xiaoxiang.cultivation.cultivation.sect.SectSavedData;
@@ -20,8 +21,12 @@ import java.util.function.Supplier;
  * 客户端请求：邀请正在交流的外门修士加入玩家所在宗门。
  *
  * <p>入宗完全复用原模组“每日申请人”路径（{@link SectSavedData#admitApplicant}）：
- * 临时写入申请人标签后调用原方法，由原方法完成长老权限、宗门住所、维度、距离、
+ * 临时写入申请人标签后调用原方法，由原方法完成长老权限、宗门住所、距离、
  * 视线、目标是否已有宗门等全部校验；无论成败都会清理临时标签。
+ *
+ * <p>原方法还要求被邀请者必须站在宗门所属维度，玩家带修士外出到别的维度时无法邀请；
+ * 这里通过 {@link CrossDimensionInvite} 只在本次调用期间跳过该维度判断，
+ * 其余校验保持不变。
  */
 public record InviteNpcToSectPacket(int entityId) {
     private static final String APPLICANT_TAG = "SectApplicant270";
@@ -88,7 +93,8 @@ public record InviteNpcToSectPacket(int entityId) {
 
         boolean admitted;
         try {
-            admitted = data.admitApplicant(player, npc);
+            // 允许在宗门维度之外邀请：仅放宽原方法的维度一致性判断
+            admitted = CrossDimensionInvite.run(() -> data.admitApplicant(player, npc));
         } finally {
             if (synthetic) {
                 // 临时标签只为复用原版准入逻辑，无论成功失败都清掉

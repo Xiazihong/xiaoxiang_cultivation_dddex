@@ -162,8 +162,9 @@ public record ForceTeleportMembersPacket() {
         BlockPos from = npc.blockPosition();
         try {
             // 已在宗门内也一并进行传送
-            forceTeleport(npc, coreLevel, core);
-            if (npc.level() == coreLevel && npc.blockPosition().distSqr(core) <= 64.0D) {
+            WanderingCultivatorEntity moved = forceTeleport(npc, coreLevel, core);
+            if (moved != null && moved.level() == coreLevel
+                    && moved.blockPosition().distSqr(core) <= 64.0D) {
                 return null;
             }
             return failureLine(name, from, "xdd.personnel.teleport.reason.mismatch");
@@ -178,17 +179,19 @@ public record ForceTeleportMembersPacket() {
      */
     private static void preloadChunks(SectSavedData data, String sectId, SectSavedData.SectRecord record,
             ServerLevel home, List<PendingMember> pending) {
-        java.util.Set<Long> loaded = new java.util.HashSet<>();
+        java.util.Set<String> loaded = new java.util.HashSet<>();
         int budget = 256;
         for (PendingMember member : pending) {
             BlockPos hint = data.journeyRecruitLastPosForGameTest(sectId, member.id());
             if (hint == null || budget <= 0) {
                 continue;
             }
+            // 旅程记录点可能位于其他维度，必须到对应维度加载才能找到实体
+            ServerLevel memberLevel = journeyLevel(home, data, sectId, member.id());
             int chunkX = hint.getX() >> 4;
             int chunkZ = hint.getZ() >> 4;
-            if (loaded.add(ChunkPos.asLong(chunkX, chunkZ))) {
-                home.getChunk(chunkX, chunkZ);
+            if (loaded.add(memberLevel.dimension().location() + "|" + ChunkPos.asLong(chunkX, chunkZ))) {
+                memberLevel.getChunk(chunkX, chunkZ);
                 budget--;
             }
         }
@@ -199,7 +202,7 @@ public record ForceTeleportMembersPacket() {
                 if (budget <= 0) {
                     break;
                 }
-                if (loaded.add(ChunkPos.asLong(pos.x, pos.z))) {
+                if (loaded.add(home.dimension().location() + "|" + ChunkPos.asLong(pos.x, pos.z))) {
                     home.getChunk(pos.x, pos.z);
                     budget--;
                 }
@@ -214,12 +217,31 @@ public record ForceTeleportMembersPacket() {
             for (int dz = -chunkRadius; dz <= chunkRadius && budget > 0; dz++) {
                 int chunkX = centerX + dx;
                 int chunkZ = centerZ + dz;
-                if (loaded.add(ChunkPos.asLong(chunkX, chunkZ))) {
+                if (loaded.add(home.dimension().location() + "|" + ChunkPos.asLong(chunkX, chunkZ))) {
                     home.getChunk(chunkX, chunkZ);
                     budget--;
                 }
             }
         }
+    }
+
+    /** 解析成员旅程记录点所在维度；缺失或无法解析时退回宗门主维度。 */
+    private static ServerLevel journeyLevel(ServerLevel home, SectSavedData data, String sectId, UUID memberId) {
+        String dimension;
+        try {
+            dimension = data.journeyRecruitDimensionForGameTest(sectId, memberId);
+        } catch (RuntimeException e) {
+            return home;
+        }
+        if (dimension == null || dimension.isBlank()) {
+            return home;
+        }
+        ResourceLocation id = ResourceLocation.tryParse(dimension);
+        if (id == null) {
+            return home;
+        }
+        ServerLevel level = home.getServer().getLevel(ResourceKey.create(Registries.DIMENSION, id));
+        return level == null ? home : level;
     }
 
     /** 反射读取玩家宗门登记的领地区块；读取失败返回空列表。 */
@@ -276,7 +298,8 @@ public record ForceTeleportMembersPacket() {
         return null;
     }
 
-    private static void forceTeleport(WanderingCultivatorEntity npc, ServerLevel coreLevel, BlockPos core) {
+    private static WanderingCultivatorEntity forceTeleport(WanderingCultivatorEntity npc, ServerLevel coreLevel,
+            BlockPos core) {
         // 先解除骑乘、牵引、目标和受伤/控制类负面效果，保证强制传送不被原状态拉回
         npc.stopRiding();
         npc.dropLeash(true, false);
@@ -295,11 +318,21 @@ public record ForceTeleportMembersPacket() {
         double y = core.getY() + 2.0;
         double z = core.getZ() + 0.5;
         if (npc.level() != coreLevel) {
-            npc.teleportTo(coreLevel, x, y, z, Set.of(), npc.getYRot(), npc.getXRot());
-        } else {
-            npc.teleportTo(x, y, z);
+            // 原模组的跨维度传送会拒绝普通传送，这里复用其宗门旅程恢复通道
+            BlockPos target = BlockPos.containing(x, y, z);
+            coreLevel.getChunkAt(target);
+            Entity transferred = npc.changeDimensionForSectJourneyRecovery(coreLevel, target);
+            if (!(transferred instanceof WanderingCultivatorEntity moved)) {
+                return null;
+            }
+            moved.teleportTo(x, y, z);
+            moved.setDeltaMovement(Vec3.ZERO);
+            moved.getNavigation().stop();
+            return moved;
         }
+        npc.teleportTo(x, y, z);
         npc.setDeltaMovement(Vec3.ZERO);
         npc.getNavigation().stop();
+        return npc;
     }
 }

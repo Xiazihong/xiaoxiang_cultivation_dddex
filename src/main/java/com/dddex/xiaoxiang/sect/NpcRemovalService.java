@@ -76,7 +76,7 @@ public final class NpcRemovalService {
                     continue;
                 }
             }
-            // 契约兽主人仍是玩家或存活个体时保留；主人已死亡/不存在则视为野生（与 killBeast 口径一致）
+            // 契约兽主人仍是玩家或存活个体时保留；主人已死亡/不存在则视为野生（与契兽休眠自动处理口径一致）
             if (isPactProtected(mob, player.server)) {
                 continue;
             }
