@@ -8,6 +8,7 @@ import com.dddex.xiaoxiang.data.FivePeaksLedger;
 import com.dddex.xiaoxiang.data.XddSectSettings;
 import com.dddex.xiaoxiang.sect.NpcRemovalService;
 import com.dddex.xiaoxiang.sect.SectNpcRespawnHandler;
+import com.dddex.xiaoxiang.sect.SectViewOverride;
 import com.dddex.xiaoxiang.sect.XddRespawnData;
 import com.dddex.xiaoxiang.sect.XddSectMemberState;
 import com.mojang.brigadier.arguments.IntegerArgumentType;
@@ -41,6 +42,8 @@ import com.xiaoxiang.cultivation.event.CapabilityEvents;
 import com.xiaoxiang.cultivation.event.DemonHatredHandler;
 import com.xiaoxiang.cultivation.event.SoulStateHandler;
 import com.xiaoxiang.cultivation.item.SectTokenItem;
+import com.xiaoxiang.cultivation.network.ModNetwork;
+import com.xiaoxiang.cultivation.network.OpenSectScreenPacket;
 import com.xiaoxiang.cultivation.registry.ModBlocks;
 import com.xiaoxiang.cultivation.registry.ModEntities;
 import com.xiaoxiang.cultivation.registry.ModItems;
@@ -78,6 +81,7 @@ import net.minecraft.world.phys.Vec3;
 import net.minecraftforge.event.RegisterCommandsEvent;
 import net.minecraftforge.eventbus.api.SubscribeEvent;
 import net.minecraftforge.fml.common.Mod;
+import net.minecraftforge.network.PacketDistributor;
 
 import java.lang.reflect.Constructor;
 import java.util.ArrayList;
@@ -120,6 +124,10 @@ public final class XddCommand {
                                         .executes(XddCommand::sweepSouls))
                                 .then(Commands.literal("pass")
                                         .executes(XddCommand::grantPassToken)))
+                        .then(Commands.literal("sectView")
+                                .executes(XddCommand::openSectView))
+                        .then(Commands.literal("sectRevive")
+                                .executes(XddCommand::forceReviveSectMembers))
                         .then(Commands.literal("npc")
                                 .then(Commands.literal("clear")
                                         .executes(context -> clearWildNpcs(context, 64))
@@ -200,6 +208,12 @@ public final class XddCommand {
         addHelpLine(lines, XddFeature.SECT_PASS,
                 "/xdd sect pass",
                 "command.xiaoxiang_cultivation_dddex.help.sect_pass");
+        addHelpLine(lines, XddFeature.SECT_VIEW,
+                "/xdd sectView",
+                "command.xiaoxiang_cultivation_dddex.help.sect_view");
+        addHelpLine(lines, XddFeature.SECT_REVIVE,
+                "/xdd sectRevive",
+                "command.xiaoxiang_cultivation_dddex.help.sect_revive");
         addHelpLine(lines, XddFeature.NPC_CLEAR,
                 "/xdd npc clear [radius]",
                 "command.xiaoxiang_cultivation_dddex.help.clear_npc");
@@ -366,6 +380,145 @@ public final class XddCommand {
         source.sendSuccess(() -> Component.translatable(
                 "command.xiaoxiang_cultivation_dddex.sect.pass.done", sectName), false);
         return 1;
+    }
+
+    /**
+     * 打开当前所处宗门的宗门总览界面（只读）。
+     *
+     * <p>宗门 id 由当前位置所在领地推导，再借助 {@link SectViewOverride} 让原版快照
+     * 按该宗门生成；因此不是成员也能查看，成员全部阵亡的遗留宗门同样可以打开。
+     */
+    private static int openSectView(CommandContext<CommandSourceStack> context) {
+        if (!FeatureGuard.allow(context.getSource(), XddFeature.SECT_VIEW)) {
+            return 0;
+        }
+        CommandSourceStack source = context.getSource();
+        ServerPlayer player = source.getPlayer();
+        if (player == null) {
+            source.sendFailure(Component.translatable(
+                    "command.xiaoxiang_cultivation_dddex.sect.spawn_lock.player_only"));
+            return 0;
+        }
+        ServerLevel level = player.serverLevel();
+        SectSavedData data = SectSavedData.get(level);
+        String target = pickSectAt(data, level, player.blockPosition(), data.sectIdOf(player));
+        if (target == null) {
+            source.sendFailure(Component.translatable(
+                    "command.xiaoxiang_cultivation_dddex.sect_view.none"));
+            return 0;
+        }
+        Optional<SectSavedData.SectRecord> recordOpt = data.byId(target);
+        if (recordOpt.isEmpty()) {
+            source.sendFailure(Component.translatable(
+                    "command.xiaoxiang_cultivation_dddex.sect_view.none"));
+            return 0;
+        }
+        SectSavedData.SectRecord record = recordOpt.get();
+        CompoundTag snapshot = SectViewOverride.run(target, () -> data.snapshot(player, null));
+        ModNetwork.CHANNEL.send(PacketDistributor.PLAYER.with(() -> player),
+                new OpenSectScreenPacket(snapshot));
+        if (data.isSectDestroyed(target)) {
+            // 灭宗后记录仍在：界面可正常打开，这里额外说明这只是遗留数据
+            source.sendSuccess(() -> Component.translatable(
+                    "command.xiaoxiang_cultivation_dddex.sect_view.destroyed", record.name), false);
+        } else {
+            source.sendSuccess(() -> Component.translatable(
+                    "command.xiaoxiang_cultivation_dddex.sect_view.done", record.name), false);
+        }
+        return 1;
+    }
+
+    /**
+     * 取玩家当前所处宗门：优先本宗，其次领地内其他宗门；
+     * 都没有时回退到“已解散但记录仍在”的宗门（按中心与半径判定）。
+     */
+    private static String pickSectAt(SectSavedData data, ServerLevel level, BlockPos pos, String ownSect) {
+        List<String> live = data.sectsContaining274(level, pos);
+        if (live.contains(ownSect)) {
+            return ownSect;
+        }
+        if (!live.isEmpty()) {
+            return live.get(0);
+        }
+        // 成员全部阵亡后原模组会把宗门标记为解散并跳过领地检索，这里按中心半径兜底
+        String dimension = level.dimension().location().toString();
+        String best = null;
+        double bestDistance = Double.MAX_VALUE;
+        for (String id : data.allSectIdsForGameTest()) {
+            if (!data.isSectDestroyed(id)) {
+                continue;
+            }
+            Optional<SectSavedData.SectRecord> recordOpt = data.byId(id);
+            if (recordOpt.isEmpty()) {
+                continue;
+            }
+            SectSavedData.SectRecord record = recordOpt.get();
+            if (record.center == null || !dimension.equals(record.dimension)) {
+                continue;
+            }
+            // 与原版领地判定一致：水平半径内且高度差不超过 96
+            long dx = (long) pos.getX() - (long) record.center.getX();
+            long dz = (long) pos.getZ() - (long) record.center.getZ();
+            long radius = Math.max(1, record.radius);
+            if (Math.abs(pos.getY() - record.center.getY()) > 96) {
+                continue;
+            }
+            double distance = (double) (dx * dx + dz * dz);
+            if (distance > (double) (radius * radius) || distance >= bestDistance) {
+                continue;
+            }
+            bestDistance = distance;
+            best = id;
+        }
+        return best;
+    }
+
+    /**
+     * 强制复活当前所处宗门的全部亡魂/待重生成员（无视重生冷却）。
+     *
+     * <p>宗门由当前位置所在领地推导，NPC 自立宗门同样可用；
+     * 只因冷却而排队的“重”成员与卡在“魂”状态的名册成员都会被直接具现为肉身。
+     */
+    private static int forceReviveSectMembers(CommandContext<CommandSourceStack> context) {
+        if (!FeatureGuard.allow(context.getSource(), XddFeature.SECT_REVIVE)) {
+            return 0;
+        }
+        CommandSourceStack source = context.getSource();
+        ServerPlayer player = source.getPlayer();
+        if (player == null) {
+            source.sendFailure(Component.translatable(
+                    "command.xiaoxiang_cultivation_dddex.sect.spawn_lock.player_only"));
+            return 0;
+        }
+        ServerLevel level = player.serverLevel();
+        SectSavedData data = SectSavedData.get(level);
+        String target = pickSectAt(data, level, player.blockPosition(), data.sectIdOf(player));
+        if (target == null) {
+            source.sendFailure(Component.translatable(
+                    "command.xiaoxiang_cultivation_dddex.sect_view.none"));
+            return 0;
+        }
+        Optional<SectSavedData.SectRecord> recordOpt = data.byId(target);
+        if (recordOpt.isEmpty()) {
+            source.sendFailure(Component.translatable(
+                    "command.xiaoxiang_cultivation_dddex.sect_view.none"));
+            return 0;
+        }
+        SectSavedData.SectRecord record = recordOpt.get();
+        if (data.isSectDestroyed(target)) {
+            source.sendFailure(Component.translatable(
+                    "command.xiaoxiang_cultivation_dddex.sect_revive.destroyed", record.name));
+            return 0;
+        }
+        int revived = SectNpcRespawnHandler.forceReviveAll(player.server, data, record, target);
+        if (revived <= 0) {
+            source.sendSuccess(() -> Component.translatable(
+                    "command.xiaoxiang_cultivation_dddex.sect_revive.none", record.name), false);
+        } else {
+            source.sendSuccess(() -> Component.translatable(
+                    "command.xiaoxiang_cultivation_dddex.sect_revive.done", record.name, revived), false);
+        }
+        return revived;
     }
 
     /** 处理卡在“魂”状态的宗门成员：丢弃残留亡魂、复位标记并安排重生。 */

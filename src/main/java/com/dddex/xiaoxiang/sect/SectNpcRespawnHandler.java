@@ -261,11 +261,12 @@ public final class SectNpcRespawnHandler {
         if (!(event.getLevel() instanceof ServerLevel level)) {
             return;
         }
-        // 宗门弟子死亡后不保留空尸体：延迟 1 tick 再移除，
-        // 让原模组先完成亡魂登记与死亡回执，避免打断重生流程
+        // 仅玩家创建的宗门弟子由本附属接管重生，其遗体被清空后没有保留价值：
+        // 延迟 1 tick 再移除，让原模组先完成亡魂登记与死亡回执，避免打断重生流程；
+        // NPC 自立宗门的弟子不进入重生流程，必须保留原模组遗体与战利品
         if (event.getEntity() instanceof CorpseEntity corpse && corpse.isNpcCorpse()) {
             UUID owner = corpse.getOwnerUuid();
-            if (owner != null && XddSectMemberState.findSectId(SectSavedData.get(level), owner) != null) {
+            if (owner != null && isPlayerSectMember(SectSavedData.get(level), owner)) {
                 MinecraftServer server = level.getServer();
                 server.tell(new TickTask(server.getTickCount() + 1, () -> {
                     if (!corpse.isRemoved()) {
@@ -282,6 +283,70 @@ public final class SectNpcRespawnHandler {
         if (hasLivingBody(level, soul.getUUID()) || isStaleSoul(level, soul)) {
             event.setCanceled(true);
         }
+    }
+
+    /**
+     * 强制复活指定宗门的全部“重”（待重生）与“魂”（亡魂）成员，无视重生冷却。
+     *
+     * <p>“重”成员直接走原有重生流程结算；“魂”成员先丢弃残魂并清除亡魂标记，
+     * 再按成员记录具现肉身。NPC 自立宗门没有本附属的重生队列，只处理其中的亡魂成员。
+     *
+     * @return 本轮真正完成具现的成员数量
+     */
+    public static int forceReviveAll(MinecraftServer server, SectSavedData data,
+                                     SectSavedData.SectRecord record, String sectId) {
+        ServerLevel level = levelOf(server, record.dimension);
+        if (level == null) {
+            return 0;
+        }
+        BlockPos spawnPos = record.corePos != null
+                ? record.corePos.above(2)
+                : record.center != null ? record.center.above() : null;
+        if (spawnPos == null) {
+            return 0;
+        }
+        // 保证具现位置所在区块已加载
+        level.getChunkAt(spawnPos);
+        XddRespawnData respawns = XddRespawnData.get(server);
+        int revived = 0;
+        // 1. 已在重生队列中的成员：不看剩余冷却，直接按原流程结算
+        for (XddRespawnData.Entry entry : respawns.forSect(sectId)) {
+            revive(server, data, respawns, entry);
+            if (respawns.entry(entry.id()) == null) {
+                revived++;
+            }
+        }
+        // 2. 仅处于亡魂状态的成员（NPC 自立宗门没有重生队列，全部走这里）
+        for (UUID memberId : XddSectMemberState.soulMembers(record)) {
+            if (respawns.entry(memberId) != null
+                    || !XddSectMemberState.hasMember(record, memberId)
+                    || hasLivingBody(level, memberId)) {
+                continue;
+            }
+            // 先清残魂与亡魂标记，再立即走重生流程具现肉身
+            clearSoulLimbo(level, data, record, memberId);
+            XddRespawnData.Entry entry = new XddRespawnData.Entry(
+                    memberId, sectId, "", "", "", "",
+                    record.dimension, spawnPos,
+                    server.overworld().getGameTime(), 0, null, null);
+            respawns.schedule(entry);
+            revive(server, data, respawns, entry);
+            if (respawns.entry(memberId) == null) {
+                revived++;
+            }
+        }
+        return revived;
+    }
+
+    /**
+     * 是否为玩家创建的宗门（{@code player:} 前缀）的成员。
+     *
+     * <p>只有这类宗门由本附属接管阵亡重生，其空遗体才需要移除；
+     * NPC 自立宗门的弟子沿用原模组遗体与战利品，不做任何处理。
+     */
+    private static boolean isPlayerSectMember(SectSavedData data, UUID memberId) {
+        String sectId = XddSectMemberState.findSectId(data, memberId);
+        return sectId != null && sectId.startsWith("player:");
     }
 
     /** 世界中是否已存在该 UUID 的活着的非亡魂身体。 */

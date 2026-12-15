@@ -24,6 +24,16 @@ public enum XddFeature {
             "临时通行令牌开关。开启时 /xdd sect pass 可为当前所处宗门签发临时通行令牌，",
             "用于宗门缺少守山弟子的情况。关闭后该命令不再出现在帮助中且无法执行。"
     }),
+    SECT_VIEW("commands", "sectView", new String[]{
+            "宗门界面查看开关。开启时 /xdd sectView 打开玩家当前所处宗门的宗门总览（只读），",
+            "成员全部阵亡、已被标记解散但记录仍在的宗门也可以查看。",
+            "关闭后该命令不再出现在帮助中且无法执行。"
+    }),
+    SECT_REVIVE("commands", "sectRevive", new String[]{
+            "宗门成员强制复活开关。开启时 /xdd sectRevive 立即复活玩家当前所处宗门的全部",
+            "亡魂（魂）与待重生（重）成员，无视重生冷却，包含 NPC 自立的宗门。",
+            "关闭后该命令不再出现在帮助中且无法执行。"
+    }),
     NPC_CLEAR("commands", "npcClear", new String[]{
             "野生 NPC 清理/复原开关。开启时 /xdd npc clear 移除周围野生修士、妖族与妖兽实体，",
             "/xdd npc restore 复原最近一次移除（只保留最近一次记录）。",

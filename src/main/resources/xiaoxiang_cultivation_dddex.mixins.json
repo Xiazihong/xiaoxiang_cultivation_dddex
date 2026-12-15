@@ -6,6 +6,7 @@
   "refmap": "xiaoxiang_cultivation_dddex.refmap.json",
   "mixins": [
     "BeastCareRestMixin",
+    "BlockBehaviourMixin",
     "BoneRemainsBlockEntityMixin",
     "CorpseEntityMixin",
     "DharmaBodyControlImmunityHandlerMixin",
